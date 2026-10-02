@@ -431,6 +431,269 @@ func TestExportImportFlowWithProjectFilter(t *testing.T) {
 	}
 }
 
+func TestLocalChunkExportUsesManifestIdentityCoverage(t *testing.T) {
+	t.Run("backfills historical entities absent from every chunk", func(t *testing.T) {
+		s := newTestStore(t)
+		seedStoreForSync(t, s)
+		if _, err := s.DB().Exec(`UPDATE sessions SET started_at='2025-01-01 00:00:00' WHERE id='s-proj'`); err != nil {
+			t.Fatalf("backdate session: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE observations SET created_at='2025-01-01 00:00:00', updated_at='2025-01-01 00:00:00' WHERE session_id='s-proj'`); err != nil {
+			t.Fatalf("backdate observation: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE user_prompts SET created_at='2025-01-01 00:00:00' WHERE session_id='s-proj'`); err != nil {
+			t.Fatalf("backdate prompt: %v", err)
+		}
+
+		syncDir := filepath.Join(t.TempDir(), ".engram")
+		writeLocalChunkFile(t, syncDir, "pastchunk00", ChunkData{})
+		writeManifestFile(t, syncDir, &Manifest{
+			Version: 1,
+			Chunks:  []ChunkEntry{{ID: "pastchunk00", CreatedBy: "alice", CreatedAt: "2025-06-01T00:00:00Z"}},
+		})
+
+		exporter := New(s, syncDir)
+		result, err := exporter.Export("alice", "proj-a")
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		if result.SessionsExported != 1 || result.ObservationsExported != 1 || result.PromptsExported != 1 {
+			t.Fatalf("expected all missing historical entities to be exported, got %+v", result)
+		}
+
+		chunkJSON, err := readGzip(filepath.Join(syncDir, "chunks", result.ChunkID+".jsonl.gz"))
+		if err != nil {
+			t.Fatalf("read chunk: %v", err)
+		}
+		var chunk ChunkData
+		if err := json.Unmarshal(chunkJSON, &chunk); err != nil {
+			t.Fatalf("unmarshal chunk: %v", err)
+		}
+		if chunk.Sessions[0].ID != "s-proj" || chunk.Observations[0].SessionID != "s-proj" || chunk.Prompts[0].SessionID != "s-proj" {
+			t.Fatalf("unexpected backfill chunk: %+v", chunk)
+		}
+
+		second, err := exporter.Export("alice", "proj-a")
+		if err != nil {
+			t.Fatalf("second export: %v", err)
+		}
+		if !second.IsEmpty {
+			t.Fatalf("expected identity backfill to be idempotent, got %+v", second)
+		}
+		manifest, err := exporter.readManifest()
+		if err != nil {
+			t.Fatalf("read manifest: %v", err)
+		}
+		if len(manifest.Chunks) != 2 {
+			t.Fatalf("second export created another chunk: %+v", manifest.Chunks)
+		}
+	})
+
+	t.Run("reexports an observation updated after its identity was covered", func(t *testing.T) {
+		s := newTestStore(t)
+		seedStoreForSync(t, s)
+		if _, err := s.AddObservation(store.AddObservationParams{
+			SessionID: "s-proj",
+			Type:      "decision",
+			Title:     "stale covered observation",
+			Content:   "must not be re-exported",
+			Project:   "proj-a",
+			Scope:     "project",
+		}); err != nil {
+			t.Fatalf("add stale covered observation: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE sessions SET started_at='2025-01-01 00:00:00' WHERE id='s-proj'`); err != nil {
+			t.Fatalf("backdate session: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE observations SET created_at='2025-01-01 00:00:00', updated_at='2025-01-01 00:00:00' WHERE session_id='s-proj'`); err != nil {
+			t.Fatalf("backdate observations: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE observations SET updated_at='2025-07-01 00:00:00' WHERE title='project observation'`); err != nil {
+			t.Fatalf("date observation update: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE user_prompts SET created_at='2025-01-01 00:00:00' WHERE session_id='s-proj'`); err != nil {
+			t.Fatalf("backdate prompt: %v", err)
+		}
+		data, err := s.ExportProject("proj-a")
+		if err != nil {
+			t.Fatalf("export project data: %v", err)
+		}
+		for i := range data.Observations {
+			data.Observations[i].ID += 1000
+		}
+		for i := range data.Prompts {
+			data.Prompts[i].ID += 1000
+		}
+
+		syncDir := filepath.Join(t.TempDir(), ".engram")
+		writeLocalChunkFile(t, syncDir, "pastchunk00", ChunkData{
+			Sessions:     data.Sessions,
+			Observations: data.Observations,
+			Prompts:      data.Prompts,
+		})
+		writeManifestFile(t, syncDir, &Manifest{
+			Version: 1,
+			Chunks:  []ChunkEntry{{ID: "pastchunk00", CreatedBy: "alice", CreatedAt: "2025-06-01T00:00:00Z"}},
+		})
+
+		result, err := New(s, syncDir).Export("alice", "proj-a")
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		if result.SessionsExported != 0 || result.ObservationsExported != 1 || result.PromptsExported != 0 {
+			t.Fatalf("expected only the updated observation, got %+v", result)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		syncID string
+	}{
+		{name: "duplicate sync IDs retain newest rows", syncID: "shared-sync-id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			if err := s.CreateSession("s-collision", "proj-a", "/tmp/proj-a"); err != nil {
+				t.Fatalf("create session: %v", err)
+			}
+			for _, title := range []string{"older observation", "newest observation"} {
+				if _, err := s.AddObservation(store.AddObservationParams{
+					SessionID: "s-collision",
+					Type:      "decision",
+					Title:     title,
+					Content:   title + " content",
+					Project:   "proj-a",
+					Scope:     "project",
+				}); err != nil {
+					t.Fatalf("add %s: %v", title, err)
+				}
+			}
+			for _, content := range []string{"older prompt", "newest prompt"} {
+				if _, err := s.AddPrompt(store.AddPromptParams{SessionID: "s-collision", Content: content, Project: "proj-a"}); err != nil {
+					t.Fatalf("add %s: %v", content, err)
+				}
+			}
+			if _, err := s.DB().Exec(`UPDATE sessions SET started_at='2025-01-01 00:00:00' WHERE id='s-collision'`); err != nil {
+				t.Fatalf("backdate session: %v", err)
+			}
+			if _, err := s.DB().Exec(`UPDATE observations SET sync_id=?, created_at='2025-01-01 00:00:00', updated_at='2025-01-01 00:00:00' WHERE session_id='s-collision'`, tc.syncID); err != nil {
+				t.Fatalf("set observation sync IDs: %v", err)
+			}
+			if _, err := s.DB().Exec(`UPDATE user_prompts SET sync_id=?, created_at='2025-01-01 00:00:00' WHERE session_id='s-collision'`, tc.syncID); err != nil {
+				t.Fatalf("set prompt sync IDs: %v", err)
+			}
+			data, err := s.ExportProject("proj-a")
+			if err != nil {
+				t.Fatalf("export project data: %v", err)
+			}
+
+			syncDir := filepath.Join(t.TempDir(), ".engram")
+			writeLocalChunkFile(t, syncDir, "pastchunk00", ChunkData{
+				Sessions:     data.Sessions,
+				Observations: data.Observations[:1],
+				Prompts:      data.Prompts[:1],
+			})
+			writeManifestFile(t, syncDir, &Manifest{
+				Version: 1,
+				Chunks:  []ChunkEntry{{ID: "pastchunk00", CreatedBy: "alice", CreatedAt: "2025-06-01T00:00:00Z"}},
+			})
+
+			exporter := New(s, syncDir)
+			result, err := exporter.Export("alice", "proj-a")
+			if err != nil {
+				t.Fatalf("export: %v", err)
+			}
+			if result.SessionsExported != 0 || result.ObservationsExported != 1 || result.PromptsExported != 1 {
+				t.Fatalf("expected one effective row per importer identity, got %+v", result)
+			}
+			chunkJSON, err := readGzip(filepath.Join(syncDir, "chunks", result.ChunkID+".jsonl.gz"))
+			if err != nil {
+				t.Fatalf("read chunk: %v", err)
+			}
+			var chunk ChunkData
+			if err := json.Unmarshal(chunkJSON, &chunk); err != nil {
+				t.Fatalf("unmarshal chunk: %v", err)
+			}
+			if chunk.Observations[0].Title != "newest observation" || chunk.Prompts[0].Content != "newest prompt" {
+				t.Fatalf("expected newest rows to match apply semantics, got observations=%+v prompts=%+v", chunk.Observations, chunk.Prompts)
+			}
+
+			second, err := exporter.Export("alice", "proj-a")
+			if err != nil {
+				t.Fatalf("second export: %v", err)
+			}
+			if !second.IsEmpty {
+				t.Fatalf("expected collision-safe export to be idempotent, got %+v", second)
+			}
+		})
+	}
+
+	t.Run("same sync ID in another project does not provide coverage", func(t *testing.T) {
+		s := newTestStore(t)
+		seedStoreForSync(t, s)
+		if _, err := s.DB().Exec(`UPDATE sessions SET started_at='2025-01-01 00:00:00'`); err != nil {
+			t.Fatalf("backdate sessions: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE observations SET sync_id='shared-observation', created_at='2025-01-01 00:00:00', updated_at='2025-01-01 00:00:00'`); err != nil {
+			t.Fatalf("set observation sync IDs: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE user_prompts SET sync_id='shared-prompt', created_at='2025-01-01 00:00:00'`); err != nil {
+			t.Fatalf("set prompt sync IDs: %v", err)
+		}
+		otherProject, err := s.ExportProject("proj-b")
+		if err != nil {
+			t.Fatalf("export other project data: %v", err)
+		}
+
+		syncDir := filepath.Join(t.TempDir(), ".engram")
+		writeLocalChunkFile(t, syncDir, "otherproject", ChunkData{
+			Sessions:     otherProject.Sessions,
+			Observations: otherProject.Observations,
+			Prompts:      otherProject.Prompts,
+		})
+		writeManifestFile(t, syncDir, &Manifest{
+			Version: 1,
+			Chunks:  []ChunkEntry{{ID: "otherproject", CreatedBy: "bob", CreatedAt: "2025-06-01T00:00:00Z"}},
+		})
+
+		result, err := New(s, syncDir).Export("alice", "proj-a")
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		if result.SessionsExported != 1 || result.ObservationsExported != 1 || result.PromptsExported != 1 {
+			t.Fatalf("expected other-project identities not to suppress proj-a, got %+v", result)
+		}
+	})
+
+	t.Run("missing manifest chunk stays non-fatal, entity still backfilled", func(t *testing.T) {
+		s := newTestStore(t)
+		seedStoreForSync(t, s)
+		// Backdate so the entity falls below the timestamp filter cutoff.
+		if _, err := s.DB().Exec(`UPDATE sessions SET started_at='2025-01-01 00:00:00' WHERE id='s-proj'`); err != nil {
+			t.Fatalf("backdate session: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE observations SET created_at='2025-01-01 00:00:00', updated_at='2025-01-01 00:00:00' WHERE session_id='s-proj'`); err != nil {
+			t.Fatalf("backdate observations: %v", err)
+		}
+		if _, err := s.DB().Exec(`UPDATE user_prompts SET created_at='2025-01-01 00:00:00' WHERE session_id='s-proj'`); err != nil {
+			t.Fatalf("backdate prompts: %v", err)
+		}
+		// Manifest lists a chunk that was never pulled to this machine.
+		syncDir := filepath.Join(t.TempDir(), ".engram")
+		writeManifestFile(t, syncDir, &Manifest{
+			Version: 1,
+			Chunks:  []ChunkEntry{{ID: "remote-only-chunk", CreatedBy: "alice", CreatedAt: "2025-06-01T00:00:00Z"}},
+		})
+		result, err := New(s, syncDir).Export("alice", "proj-a")
+		if err != nil {
+			t.Fatalf("export with missing chunk: %v", err)
+		}
+		if result.SessionsExported != 1 || result.ObservationsExported != 1 || result.PromptsExported != 1 {
+			t.Fatalf("expected missing chunk to be non-fatal and all entities still exported, got %+v", result)
+		}
+	})
+}
+
 func TestLocalChunkExportIncludesProjectRelations(t *testing.T) {
 	s := newTestStore(t)
 	seedRelationForProject(t, s, "proj-a", "sess-rel-a", "rel-proj-a")
@@ -3066,5 +3329,179 @@ func TestChunkTrackingTargetKeyScopesBySyncTarget(t *testing.T) {
 	}
 	if got := cloud.chunkTrackingTargetKey("PROJ-B"); got != "cloud:proj-b" {
 		t.Fatalf("expected explicit normalized cloud project target key, got %q", got)
+	}
+}
+
+// TestEffectiveExportDataRejectsBlankSyncID verifies the error guard that fires
+// when an observation or prompt with a blank sync_id reaches effectiveExportData.
+// Post-migration this path is unreachable in production; the guard exists to
+// surface any regression loudly rather than silently misrouting data.
+func TestEffectiveExportDataRejectsBlankSyncID(t *testing.T) {
+	data := &store.ExportData{
+		Observations: []store.Observation{
+			{ID: 42, SyncID: ""},
+		},
+	}
+	_, _, err := effectiveExportData(data)
+	if err == nil {
+		t.Fatal("expected error for blank observation SyncID, got nil")
+	}
+	if !strings.Contains(err.Error(), "blank sync_id") {
+		t.Errorf("expected 'blank sync_id' in error message, got: %v", err)
+	}
+
+	data2 := &store.ExportData{
+		Prompts: []store.Prompt{
+			{ID: 7, SyncID: ""},
+		},
+	}
+	_, _, err = effectiveExportData(data2)
+	if err == nil {
+		t.Fatal("expected error for blank prompt SyncID, got nil")
+	}
+	if !strings.Contains(err.Error(), "blank sync_id") {
+		t.Errorf("expected 'blank sync_id' in error message, got: %v", err)
+	}
+}
+
+// TestExportedChunkIdentitiesSessionProjectsAcrossChunks verifies that an
+// observation whose session lives in an earlier chunk is correctly identified as
+// already exported. The old per-chunk sessionProjects rebuild would miss this,
+// causing the observation to be re-exported on every run.
+func TestExportedChunkIdentitiesSessionProjectsAcrossChunks(t *testing.T) {
+	dir := t.TempDir()
+	s := newTestStore(t)
+	sy := New(s, dir)
+
+	const (
+		sessionID = "sess-cross-chunk"
+		obsSyncID = "obs-cross-chunk-001"
+	)
+
+	// Chunk 1: session belonging to "proj-a".
+	writeLocalChunkFile(t, dir, "chunk-1", ChunkData{
+		Sessions: []store.Session{{ID: sessionID, Project: "proj-a"}},
+	})
+	// Chunk 2: observation that inherits project from the session in chunk 1.
+	writeLocalChunkFile(t, dir, "chunk-2", ChunkData{
+		Observations: []store.Observation{
+			{ID: 1, SyncID: obsSyncID, SessionID: sessionID},
+		},
+	})
+
+	manifest := &Manifest{
+		Chunks: []ChunkEntry{
+			{ID: "chunk-1", CreatedAt: "2025-01-01T00:00:00Z"},
+			{ID: "chunk-2", CreatedAt: "2025-01-02T00:00:00Z"},
+		},
+	}
+	candidates := &dataIdentityCandidates{
+		sessions:     make(map[string]struct{}),
+		observations: map[string]identityCandidate{obsSyncID: {}},
+		prompts:      make(map[string]identityCandidate),
+	}
+
+	identities, err := sy.exportedChunkIdentities(manifest, "proj-a", candidates)
+	if err != nil {
+		t.Fatalf("exportedChunkIdentities: %v", err)
+	}
+	if _, covered := identities.observations[obsSyncID]; !covered {
+		t.Errorf("observation %s should be marked as already exported (session in earlier chunk) but was not", obsSyncID)
+	}
+}
+
+// TestRoundTripObservationAbsentFromChunks proves the user-facing backfill
+// claim: an observation and prompt created BEFORE the newest chunk timestamp but
+// absent from every chunk are exported by includeMissingData and survive a full
+// import into a fresh store.
+func TestRoundTripObservationAbsentFromChunks(t *testing.T) {
+	resetSyncTestHooks(t)
+
+	srcDir := t.TempDir()
+	src := newTestStore(t)
+
+	if err := src.CreateSession("sess-rt", "proj-a", "/tmp/proj-a"); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	obsID, err := src.AddObservation(store.AddObservationParams{
+		SessionID: "sess-rt",
+		Type:      "decision",
+		Title:     "stuck observation",
+		Content:   "this was never in any chunk",
+		Project:   "proj-a",
+		Scope:     "project",
+	})
+	if err != nil {
+		t.Fatalf("add observation: %v", err)
+	}
+	obs, err := src.GetObservation(obsID)
+	if err != nil {
+		t.Fatalf("get observation: %v", err)
+	}
+	if _, err := src.AddPrompt(store.AddPromptParams{
+		SessionID: "sess-rt",
+		Content:   "stuck prompt",
+		Project:   "proj-a",
+	}); err != nil {
+		t.Fatalf("add prompt: %v", err)
+	}
+
+	// Write a chunk with a far-future timestamp. The observation and prompt were
+	// just created (timestamp ≈ now), so filterNewData excludes them (created_at <
+	// chunk timestamp). The chunk intentionally omits both; includeMissingData
+	// must backfill them into the new export chunk.
+	writeLocalChunkFile(t, srcDir, "chunk-past", ChunkData{
+		Sessions: []store.Session{{ID: "sess-rt", Project: "proj-a"}},
+	})
+	writeManifestFile(t, srcDir, &Manifest{
+		Version: 1,
+		Chunks:  []ChunkEntry{{ID: "chunk-past", CreatedAt: "2099-01-01T00:00:00Z", Sessions: 1}},
+	})
+
+	sy := New(src, srcDir)
+	result, err := sy.Export("test-machine", "")
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if result.IsEmpty {
+		t.Fatal("Export returned IsEmpty; expected stuck observation and prompt to be backfilled")
+	}
+
+	// Confirm the observation appears in the newly exported chunk.
+	raw, err := sy.transport.ReadChunk(result.ChunkID)
+	if err != nil {
+		t.Fatalf("ReadChunk %s: %v", result.ChunkID, err)
+	}
+	var newChunk ChunkData
+	if err := json.Unmarshal(raw, &newChunk); err != nil {
+		t.Fatalf("unmarshal new chunk: %v", err)
+	}
+	foundObs := false
+	for _, o := range newChunk.Observations {
+		if o.SyncID == obs.SyncID {
+			foundObs = true
+			break
+		}
+	}
+	if !foundObs {
+		t.Errorf("observation SyncID %s not found in exported chunk (%d observations exported)", obs.SyncID, len(newChunk.Observations))
+	}
+	if len(newChunk.Prompts) == 0 {
+		t.Error("expected stuck prompt to appear in exported chunk, got 0 prompts")
+	}
+
+	// Round-trip: import the updated manifest (chunk-past + new chunk) into a
+	// fresh store. Both the observation and the prompt must survive.
+	dst := newTestStore(t)
+	importSy := New(dst, srcDir)
+	importResult, err := importSy.Import()
+	if err != nil {
+		t.Fatalf("Import into fresh store: %v", err)
+	}
+	if importResult.ObservationsImported == 0 {
+		t.Error("expected observation to be imported into fresh store, got ObservationsImported=0")
+	}
+	if importResult.PromptsImported == 0 {
+		t.Error("expected prompt to be imported into fresh store, got PromptsImported=0")
 	}
 }

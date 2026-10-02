@@ -21,6 +21,7 @@ package sync
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -404,17 +405,22 @@ func (sy *Syncer) Export(createdBy string, project string) (*SyncResult, error) 
 
 		// Get the timestamp of the last chunk to filter "new" data
 		lastChunkTime := sy.lastChunkTime(manifest)
+		effectiveData, candidates, err := effectiveExportData(data)
+		if err != nil {
+			return nil, fmt.Errorf("prepare export data: %w", err)
+		}
+		exported, err := sy.exportedChunkIdentities(manifest, project, candidates)
+		if err != nil {
+			return nil, fmt.Errorf("scan exported identities: %w", err)
+		}
 
 		// Filter to only new data (created after last chunk)
-		chunk = sy.filterNewData(data, lastChunkTime)
+		chunk = sy.filterNewData(effectiveData, lastChunkTime)
+		includeMissingData(chunk, effectiveData, exported)
 
 		// Relations are filtered by chunk presence, not timestamp; see the
 		// rationale on filterRelationMutationsForExport and issue #353.
-		exportedRelations, err := sy.exportedRelationKeys(manifest)
-		if err != nil {
-			return nil, fmt.Errorf("scan exported relations: %w", err)
-		}
-		chunk.Mutations = filterRelationMutationsForExport(relationMutations, exportedRelations, lastChunkTime)
+		chunk.Mutations = filterRelationMutationsForExport(relationMutations, exported.relations, lastChunkTime)
 	}
 
 	// Nothing new to export
@@ -1196,20 +1202,138 @@ func (sy *Syncer) filterNewData(data *store.ExportData, lastChunkTime string) *C
 	return chunk
 }
 
-// exportedRelationKeys returns the set of relation EntityKeys already present
-// in the chunks recorded by the manifest. The manifest itself does not track
-// relations, so the chunk contents are the source of truth for "has this
-// relation ever been exported".
-//
-// Cost: this reads every chunk listed in the manifest on each export. A
-// relation may live in any chunk, so the scan cannot stop early. For very long
-// sync histories this is O(total chunks); tracking relation keys in the
-// manifest would remove the rescan if it ever becomes a bottleneck.
-func (sy *Syncer) exportedRelationKeys(m *Manifest) (map[string]struct{}, error) {
-	keys := make(map[string]struct{})
-	if m == nil {
-		return keys, nil
+type chunkIdentities struct {
+	sessions     map[string]struct{}
+	observations map[string]struct{}
+	prompts      map[string]struct{}
+	relations    map[string]struct{}
+}
+
+type identityCandidate struct {
+	requireSignature bool
+	signature        [sha256.Size]byte
+}
+
+type dataIdentityCandidates struct {
+	sessions     map[string]struct{}
+	observations map[string]identityCandidate
+	prompts      map[string]identityCandidate
+}
+
+func effectiveExportData(data *store.ExportData) (*store.ExportData, *dataIdentityCandidates, error) {
+	effective := *data
+	effective.Observations = nil
+	effective.Prompts = nil
+	candidates := &dataIdentityCandidates{
+		sessions:     make(map[string]struct{}, len(data.Sessions)),
+		observations: make(map[string]identityCandidate),
+		prompts:      make(map[string]identityCandidate),
 	}
+	for _, session := range data.Sessions {
+		candidates.sessions[session.ID] = struct{}{}
+	}
+
+	observationCounts := make(map[string]int, len(data.Observations))
+	newestObservation := make(map[string]int, len(data.Observations))
+	for index, observation := range data.Observations {
+		if observation.SyncID == "" {
+			return nil, nil, fmt.Errorf("export invariant violated: observation id=%d has blank sync_id; run database migrations or report as a bug", observation.ID)
+		}
+		observationCounts[observation.SyncID]++
+		selected, exists := newestObservation[observation.SyncID]
+		if !exists || observation.ID >= data.Observations[selected].ID {
+			newestObservation[observation.SyncID] = index
+		}
+	}
+	for index, observation := range data.Observations {
+		if newestObservation[observation.SyncID] != index {
+			continue
+		}
+		effective.Observations = append(effective.Observations, observation)
+		candidate := identityCandidate{requireSignature: observationCounts[observation.SyncID] > 1}
+		if candidate.requireSignature {
+			sig, err := observationCoverageSignature(observation)
+			if err != nil {
+				return nil, nil, fmt.Errorf("observation coverage signature for %s: %w", observation.SyncID, err)
+			}
+			candidate.signature = sig
+		}
+		candidates.observations[observation.SyncID] = candidate
+	}
+
+	promptCounts := make(map[string]int, len(data.Prompts))
+	newestPrompt := make(map[string]int, len(data.Prompts))
+	for index, prompt := range data.Prompts {
+		if prompt.SyncID == "" {
+			return nil, nil, fmt.Errorf("export invariant violated: prompt id=%d has blank sync_id; run database migrations or report as a bug", prompt.ID)
+		}
+		promptCounts[prompt.SyncID]++
+		selected, exists := newestPrompt[prompt.SyncID]
+		if !exists || prompt.ID >= data.Prompts[selected].ID {
+			newestPrompt[prompt.SyncID] = index
+		}
+	}
+	for index, prompt := range data.Prompts {
+		if newestPrompt[prompt.SyncID] != index {
+			continue
+		}
+		effective.Prompts = append(effective.Prompts, prompt)
+		candidate := identityCandidate{requireSignature: promptCounts[prompt.SyncID] > 1}
+		if candidate.requireSignature {
+			sig, err := promptCoverageSignature(prompt)
+			if err != nil {
+				return nil, nil, fmt.Errorf("prompt coverage signature for %s: %w", prompt.SyncID, err)
+			}
+			candidate.signature = sig
+		}
+		candidates.prompts[prompt.SyncID] = candidate
+	}
+
+	return &effective, candidates, nil
+}
+
+func observationCoverageSignature(observation store.Observation) ([sha256.Size]byte, error) {
+	observation.ID = 0
+	payload, err := json.Marshal(observation)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(payload), nil
+}
+
+func promptCoverageSignature(prompt store.Prompt) ([sha256.Size]byte, error) {
+	prompt.ID = 0
+	payload, err := json.Marshal(prompt)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(payload), nil
+}
+
+// exportedChunkIdentities returns stable entity identities already present in
+// the chunks recorded by the manifest. Chunk contents, rather than timestamps,
+// are the source of truth for whether an entity has ever been exported. It
+// retains coverage only for current export candidates, so memory use is scoped
+// even though correctness still requires streaming every manifest chunk.
+func (sy *Syncer) exportedChunkIdentities(m *Manifest, project string, candidates *dataIdentityCandidates) (*chunkIdentities, error) {
+	identities := &chunkIdentities{
+		sessions:     make(map[string]struct{}),
+		observations: make(map[string]struct{}),
+		prompts:      make(map[string]struct{}),
+		relations:    make(map[string]struct{}),
+	}
+	if m == nil {
+		return identities, nil
+	}
+	targetProject, _ := store.NormalizeProject(project)
+
+	// First pass: read all chunks and build a complete cross-chunk sessionProjects
+	// map before evaluating identity coverage. An observation in chunk N whose
+	// session lives in chunk N-1 would fail projectMatches if sessionProjects
+	// were rebuilt per-chunk.
+	type parsedChunk struct{ data ChunkData }
+	allChunks := make([]parsedChunk, 0, len(m.Chunks))
+	sessionProjects := make(map[string]string)
 	for _, entry := range m.Chunks {
 		// Read through the transport (not the local filesystem directly) so the
 		// scan honors the active backend — the import path uses the same
@@ -1219,8 +1343,8 @@ func (sy *Syncer) exportedRelationKeys(m *Manifest) (map[string]struct{}, error)
 			if errors.Is(err, ErrChunkNotFound) {
 				// The manifest can list chunks that live on another machine and
 				// were never pulled locally. A missing chunk contributes no known
-				// relations; at worst a relation is re-exported, which is an
-				// idempotent upsert — never a silent drop. A chunk that exists
+				// identities; at worst data is re-exported through idempotent
+				// imports — never silently dropped. A chunk that exists
 				// but cannot be read is a real fault and fails loudly below.
 				continue
 			}
@@ -1230,13 +1354,119 @@ func (sy *Syncer) exportedRelationKeys(m *Manifest) (map[string]struct{}, error)
 		if err := json.Unmarshal(raw, &chunk); err != nil {
 			return nil, fmt.Errorf("unmarshal chunk %s: %w", entry.ID, err)
 		}
+		for _, session := range chunk.Sessions {
+			sessionProject, _ := store.NormalizeProject(session.Project)
+			sessionProjects[session.ID] = sessionProject
+		}
+		allChunks = append(allChunks, parsedChunk{data: chunk})
+	}
+
+	// Second pass: check entity identities using the complete sessionProjects map.
+	for _, pc := range allChunks {
+		chunk := pc.data
+		for _, session := range chunk.Sessions {
+			sessionProject, _ := store.NormalizeProject(session.Project)
+			if _, wanted := candidates.sessions[session.ID]; wanted && projectMatches(targetProject, sessionProject, "", sessionProjects) {
+				identities.sessions[session.ID] = struct{}{}
+			}
+		}
+		for _, observation := range chunk.Observations {
+			candidate, wanted := candidates.observations[observation.SyncID]
+			if !wanted || !projectMatches(targetProject, optionalString(observation.Project), observation.SessionID, sessionProjects) {
+				continue
+			}
+			if !candidate.requireSignature {
+				identities.observations[observation.SyncID] = struct{}{}
+				continue
+			}
+			sig, err := observationCoverageSignature(observation)
+			if err != nil {
+				return nil, fmt.Errorf("observation coverage signature for %s: %w", observation.SyncID, err)
+			}
+			if candidate.signature == sig {
+				identities.observations[observation.SyncID] = struct{}{}
+			}
+		}
+		for _, prompt := range chunk.Prompts {
+			candidate, wanted := candidates.prompts[prompt.SyncID]
+			if !wanted || !projectMatches(targetProject, prompt.Project, prompt.SessionID, sessionProjects) {
+				continue
+			}
+			if !candidate.requireSignature {
+				identities.prompts[prompt.SyncID] = struct{}{}
+				continue
+			}
+			sig, err := promptCoverageSignature(prompt)
+			if err != nil {
+				return nil, fmt.Errorf("prompt coverage signature for %s: %w", prompt.SyncID, err)
+			}
+			if candidate.signature == sig {
+				identities.prompts[prompt.SyncID] = struct{}{}
+			}
+		}
 		for _, mutation := range chunk.Mutations {
 			if mutation.Entity == store.SyncEntityRelation {
-				keys[mutation.EntityKey] = struct{}{}
+				identities.relations[mutation.EntityKey] = struct{}{}
 			}
 		}
 	}
-	return keys, nil
+	return identities, nil
+}
+
+func optionalString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func projectMatches(targetProject, entityProject, sessionID string, sessionProjects map[string]string) bool {
+	if strings.TrimSpace(targetProject) == "" {
+		return true
+	}
+	entityProject, _ = store.NormalizeProject(entityProject)
+	if strings.TrimSpace(entityProject) == "" {
+		entityProject = sessionProjects[sessionID]
+	}
+	return entityProject == targetProject
+}
+
+func includeMissingData(chunk *ChunkData, data *store.ExportData, exported *chunkIdentities) {
+	includedSessions := make(map[string]struct{}, len(chunk.Sessions))
+	for _, session := range chunk.Sessions {
+		includedSessions[session.ID] = struct{}{}
+	}
+	for _, session := range data.Sessions {
+		_, wasExported := exported.sessions[session.ID]
+		_, alreadyIncluded := includedSessions[session.ID]
+		if !wasExported && !alreadyIncluded {
+			chunk.Sessions = append(chunk.Sessions, session)
+		}
+	}
+
+	includedObservations := make(map[string]struct{}, len(chunk.Observations))
+	for _, observation := range chunk.Observations {
+		includedObservations[observation.SyncID] = struct{}{}
+	}
+	for _, observation := range data.Observations {
+		_, wasExported := exported.observations[observation.SyncID]
+		_, alreadyIncluded := includedObservations[observation.SyncID]
+		if !wasExported && !alreadyIncluded {
+			chunk.Observations = append(chunk.Observations, observation)
+		}
+	}
+
+	includedPrompts := make(map[string]struct{}, len(chunk.Prompts))
+	for _, prompt := range chunk.Prompts {
+		includedPrompts[prompt.SyncID] = struct{}{}
+	}
+	for _, prompt := range data.Prompts {
+		_, wasExported := exported.prompts[prompt.SyncID]
+		_, alreadyIncluded := includedPrompts[prompt.SyncID]
+		if !wasExported && !alreadyIncluded {
+			chunk.Prompts = append(chunk.Prompts, prompt)
+		}
+	}
 }
 
 // filterRelationMutationsForExport returns the relation mutations that still

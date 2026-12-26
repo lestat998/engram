@@ -6,6 +6,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -562,7 +564,9 @@ type storeHooks struct {
 	query   func(db queryer, query string, args ...any) (*sql.Rows, error)
 	queryIt func(db queryer, query string, args ...any) (rowScanner, error)
 	beginTx func(db *sql.DB) (*sql.Tx, error)
-	commit  func(tx *sql.Tx) error
+	// beginReadTx starts a transaction that must not write.
+	beginReadTx func(db *sql.DB) (*sql.Tx, error)
+	commit      func(tx *sql.Tx) error
 }
 
 func defaultStoreHooks() storeHooks {
@@ -583,6 +587,7 @@ func defaultStoreHooks() storeHooks {
 		beginTx: func(db *sql.DB) (*sql.Tx, error) {
 			return db.Begin()
 		},
+		beginReadTx: beginReadOnlyTx,
 		commit: func(tx *sql.Tx) error {
 			return tx.Commit()
 		},
@@ -626,11 +631,37 @@ func (s *Store) beginTxHook() (*sql.Tx, error) {
 	return s.db.Begin()
 }
 
+// beginReadOnlyTx starts a deferred transaction: the driver ignores _txlock for
+// read-only transactions.
+func beginReadOnlyTx(db *sql.DB) (*sql.Tx, error) {
+	return db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+}
+
+func (s *Store) beginReadTxHook() (*sql.Tx, error) {
+	if s.hooks.beginReadTx != nil {
+		return s.hooks.beginReadTx(s.db)
+	}
+	return beginReadOnlyTx(s.db)
+}
+
 func (s *Store) commitHook(tx *sql.Tx) error {
 	if s.hooks.commit != nil {
 		return s.hooks.commit(tx)
 	}
 	return tx.Commit()
+}
+
+// sqliteDSN builds the modernc.org/sqlite DSN for dbPath. _txlock=immediate
+// makes transactions take the write lock at BEGIN, so busy_timeout serializes
+// read-then-write transactions across processes. A deferred BEGIN fails them
+// with SQLITE_BUSY_SNAPSHOT instead. Read-only transactions stay deferred.
+func sqliteDSN(dbPath string) string {
+	// The driver cuts a plain path at the first "?", so such a path has to be
+	// passed as an escaped file: URI.
+	if strings.Contains(dbPath, "?") {
+		dbPath = (&url.URL{Scheme: "file", Path: dbPath}).String()
+	}
+	return dbPath + "?_txlock=immediate"
 }
 
 func New(cfg Config) (*Store, error) {
@@ -642,7 +673,7 @@ func New(cfg Config) (*Store, error) {
 	}
 
 	dbPath := filepath.Join(cfg.DataDir, "engram.db")
-	db, err := openDB("sqlite", dbPath)
+	db, err := openDB("sqlite", sqliteDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("engram: open database: %w", err)
 	}
@@ -650,8 +681,8 @@ func New(cfg Config) (*Store, error) {
 
 	// SQLite performance pragmas
 	pragmas := []string{
-		"PRAGMA journal_mode = WAL",
 		"PRAGMA busy_timeout = 5000",
+		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
 		"PRAGMA foreign_keys = ON",
 	}
@@ -683,15 +714,15 @@ func newWithoutRepair(cfg Config) (*Store, error) {
 	}
 
 	dbPath := filepath.Join(cfg.DataDir, "engram.db")
-	db, err := openDB("sqlite", dbPath)
+	db, err := openDB("sqlite", sqliteDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("engram: open database: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 
 	pragmas := []string{
-		"PRAGMA journal_mode = WAL",
 		"PRAGMA busy_timeout = 5000",
+		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
 		"PRAGMA foreign_keys = ON",
 	}
@@ -1471,7 +1502,7 @@ func (s *Store) evaluateCloudUpgradeLegacyMutations(project string) ([]cloudUpgr
 }
 
 func (s *Store) withReadTx(fn func(tx *sql.Tx) ([]cloudUpgradeLegacyMutationEvaluation, error)) ([]cloudUpgradeLegacyMutationEvaluation, error) {
-	tx, err := s.beginTxHook()
+	tx, err := s.beginReadTxHook()
 	if err != nil {
 		return nil, err
 	}

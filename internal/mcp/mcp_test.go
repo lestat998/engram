@@ -1622,6 +1622,7 @@ func TestResolveToolsAgentProfile(t *testing.T) {
 		"mem_review",          // lifecycle review list/maintenance
 		"mem_pin",             // local context priority
 		"mem_unpin",           // local context priority
+		"mem_consolidate",     // preview/confirm curation
 	}
 	for _, tool := range expectedTools {
 		if !result[tool] {
@@ -1672,7 +1673,7 @@ func TestResolveToolsCombinedProfiles(t *testing.T) {
 		"mem_session_start", "mem_session_end", "mem_get_observation",
 		"mem_suggest_topic_key", "mem_capture_passive", "mem_save_prompt",
 		"mem_update", "mem_delete", "mem_stats", "mem_timeline", "mem_merge_projects",
-		"mem_current_project", "mem_judge", "mem_compare", "mem_doctor", "mem_review", "mem_pin", "mem_unpin",
+		"mem_current_project", "mem_judge", "mem_compare", "mem_doctor", "mem_review", "mem_pin", "mem_unpin", "mem_consolidate",
 	}
 	for _, tool := range allTools {
 		if !result[tool] {
@@ -2259,7 +2260,7 @@ func TestNewServerWithToolsNilRegistersAll(t *testing.T) {
 		"mem_suggest_topic_key", "mem_capture_passive", "mem_save_prompt",
 		"mem_update", "mem_delete", "mem_stats", "mem_timeline", "mem_merge_projects",
 		"mem_current_project", "mem_judge", "mem_compare", "mem_doctor", "mem_review",
-		"mem_pin", "mem_unpin",
+		"mem_pin", "mem_unpin", "mem_consolidate",
 	}
 
 	for _, name := range allTools {
@@ -2364,14 +2365,14 @@ func TestNewServerBackwardsCompatible(t *testing.T) {
 	srv := NewServer(s)
 	tools := srv.ListTools()
 
-	// 18 agent + 4 admin = 22 total.
-	if len(tools) != 22 {
-		t.Errorf("NewServer should register all 22 tools, got %d", len(tools))
+	// 19 agent + 4 admin = 23 total.
+	if len(tools) != 23 {
+		t.Errorf("NewServer should register all 23 tools, got %d", len(tools))
 	}
 }
 
 func TestProfileConsistency(t *testing.T) {
-	// Verify that agent + admin = all 22 tools
+	// Verify that agent + admin = all 23 tools
 	combined := make(map[string]bool)
 	for tool := range ProfileAgent {
 		combined[tool] = true
@@ -2380,9 +2381,9 @@ func TestProfileConsistency(t *testing.T) {
 		combined[tool] = true
 	}
 
-	// 18 agent + 4 admin = 22 total.
-	if len(combined) != 22 {
-		t.Errorf("agent + admin should cover all 22 tools, got %d", len(combined))
+	// 19 agent + 4 admin = 23 total.
+	if len(combined) != 23 {
+		t.Errorf("agent + admin should cover all 23 tools, got %d", len(combined))
 	}
 
 	// Verify no overlap between profiles
@@ -2439,7 +2440,7 @@ func TestNonCoreToolsAreDeferred(t *testing.T) {
 		"mem_update", "mem_suggest_topic_key",
 		"mem_session_start", "mem_session_end",
 		"mem_stats", "mem_delete", "mem_timeline",
-		"mem_capture_passive", "mem_merge_projects",
+		"mem_capture_passive", "mem_merge_projects", "mem_consolidate",
 	}
 	for _, name := range deferredTools {
 		tool := tools[name]
@@ -2710,9 +2711,9 @@ func TestNewServerWithConfig(t *testing.T) {
 		t.Fatal("expected MCP server instance")
 	}
 	tools := srv.ListTools()
-	// Should have all 22 tools (18 agent + 4 admin).
-	if len(tools) != 22 {
-		t.Errorf("NewServerWithConfig should register all 22 tools, got %d", len(tools))
+	// Should have all 23 tools (19 agent + 4 admin).
+	if len(tools) != 23 {
+		t.Errorf("NewServerWithConfig should register all 23 tools, got %d", len(tools))
 	}
 }
 

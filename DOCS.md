@@ -15,7 +15,7 @@ This is the complete technical reference for Engram. For getting started, see th
 | [CLI Capabilities](#cli-capabilities)                     | Stable install-time feature detection                        |
 | [Database Schema](#database-schema)                       | Tables, FTS5, SQLite config                                  |
 | [HTTP API](#http-api-endpoints)                           | All REST endpoints with request/response details             |
-| [MCP Tools](#mcp-tools-20-tools)                          | Detailed reference for all 20 memory tools                   |
+| [MCP Tools](#mcp-tools-23-tools)                          | Detailed reference for all 23 memory tools                   |
 | [MCP Project Resolution](#mcp-project-resolution)         | Auto-detection algorithm, response envelope, tool categories |
 | [Memory Protocol](#memory-protocol)                       | When/how agents should use the tools                         |
 | [Project Name Normalization](#project-name-normalization) | Auto-detection, normalization, similar-project warnings      |
@@ -853,7 +853,7 @@ Returns success even when cwd is ambiguous — empty `project` + non-empty `avai
 
 ---
 
-## MCP Tools (20 tools)
+## MCP Tools (23 tools)
 
 ### mem_search
 
@@ -912,6 +912,36 @@ Save responses include committed `id`, `sync_id`, and `revision_count`, plus lif
 ### mem_update
 
 Update an observation by ID. Public schema supports partial updates for `title`, `content`, `type`, `scope`, and `topic_key`. For legacy/raw MCP clients, a non-empty `project` argument is still tolerated by the handler even though it is not exposed in the schema.
+
+### mem_consolidate
+
+Merge two or more memories into a new one and soft-delete the originals, in one transaction. Destructive. Deferred, in the `agent` profile.
+
+Required: `ids_to_delete` (at least two distinct observation IDs), `new_title`, `new_content`, `expected_project` (the project that owns every source; checked, never used to move memories). Optional: `type` (default: the newest source's), `topic_key`, `confirm` (default `false`), `fingerprint`. Other arguments are rejected.
+
+1. Call without `confirm`. The preview returns `status: "preview"` and `plan` (`sources`, `survivor`, `fingerprint`) and writes nothing.
+2. Show the plan to the user and get their explicit approval.
+3. Repeat the same arguments with `confirm: true` and the `fingerprint`. The result has `status: "consolidated"`, `survivor` and `soft_deleted_ids`.
+
+What the new memory keeps:
+
+- Session and scope of the newest source, plus a `## consolidated_from` footer listing the source `sync_id`s.
+- A pin, if any source was pinned. Pins are local and do not sync.
+- With `topic_key`, a `revision_count` above every revision that topic has had, so a stale `expected_revision` conflicts. Without it, the sources' topic keys are not carried over.
+- Title and content pass the same `<private>` redaction as `mem_save`.
+
+Relations and pending judgments that point to the sources are left as they are, as after `mem_delete`. No `review_after` date is set on the new memory.
+
+Errors return `code`, `error_code` and `error`:
+
+| Code | Meaning |
+|------|---------|
+| `invalid_arguments` | Missing or malformed argument |
+| `project_mismatch` | A source is not owned by `expected_project` |
+| `fingerprint_mismatch` | Something changed since the preview; includes a new `plan` to show and approve |
+| `topic_conflict` | A memory outside `ids_to_delete` already holds `topic_key` |
+| `content_too_long` | Content plus footer exceeds the maximum observation length; nothing is truncated |
+| `consolidation_refused` | Missing, deleted or repeated ID, mixed projects or scopes, or a source that already lists another one in its footer |
 
 ### mem_review
 

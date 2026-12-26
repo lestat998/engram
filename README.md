@@ -117,18 +117,18 @@ Full environment variable reference → [DOCS.md#environment-variables](DOCS.md#
 
 Full details on session lifecycle, topic keys, and memory hygiene → [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
-## MCP Tools (20)
+## MCP Tools (23)
 
 | Category               | Tools                                                                                                            |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| **Save & Update**      | `mem_save`, `mem_update`, `mem_delete`, `mem_suggest_topic_key`                                                  |
+| **Save & Update**      | `mem_save`, `mem_update`, `mem_delete`, `mem_consolidate`, `mem_suggest_topic_key`                               |
 | **Search & Retrieve**  | `mem_search`, `mem_context`, `mem_timeline`, `mem_get_observation`                                               |
 | **Session Lifecycle**  | `mem_session_start`, `mem_session_end`, `mem_session_summary`                                                    |
 | **Conflict Surfacing** | `mem_judge`, `mem_compare`                                                                                       |
-| **Lifecycle Review**   | `mem_review`                                                                                                      |
+| **Lifecycle Review**   | `mem_review`, `mem_pin`, `mem_unpin`                                                                             |
 | **Utilities**          | `mem_save_prompt`, `mem_stats`, `mem_capture_passive`, `mem_merge_projects`, `mem_current_project`, `mem_doctor` |
 
-Full tool reference with parameters → [DOCS.md#mcp-tools-20-tools](DOCS.md#mcp-tools-20-tools)
+Full tool reference with parameters → [DOCS.md#mcp-tools-23-tools](DOCS.md#mcp-tools-23-tools)
 
 ## Terminal UI
 

@@ -6,8 +6,8 @@
 //
 // Tool profiles allow agents to load only the tools they need:
 //
-//	engram mcp                    → all 19 tools (default)
-//	engram mcp --tools=agent      → 15 tools agents actually use (per skill files)
+//	engram mcp                    → all 23 tools (default)
+//	engram mcp --tools=agent      → 19 tools agents actually use (per skill files)
 //	engram mcp --tools=admin      → 4 tools for TUI/CLI (delete, stats, timeline, merge)
 //	engram mcp --tools=agent,admin → combine profiles
 //	engram mcp --tools=mem_save,mem_search → individual tool names
@@ -115,6 +115,7 @@ var ProfileAgent = map[string]bool{
 	"mem_review":            true, // list/mark observations whose review_after lifecycle is stale
 	"mem_pin":               true, // local pin for context priority
 	"mem_unpin":             true, // local unpin for context priority
+	"mem_consolidate":       true, // atomic merge after preview and user approval
 }
 
 // ProfileAdmin contains tools for TUI, dashboards, and manual curation
@@ -187,7 +188,7 @@ CORE TOOLS (always available — use without ToolSearch):
 
 DEFERRED TOOLS (use ToolSearch when needed):
   mem_update, mem_review, mem_pin, mem_unpin, mem_suggest_topic_key, mem_session_start, mem_session_end,
-  mem_stats, mem_delete, mem_timeline, mem_capture_passive, mem_merge_projects
+  mem_stats, mem_delete, mem_timeline, mem_capture_passive, mem_merge_projects, mem_consolidate
 
 PROACTIVE SAVE RULE: Call mem_save immediately after ANY decision, bug fix, discovery, or convention — not just when asked.
 
@@ -257,6 +258,9 @@ func shouldRegister(name string, allowlist map[string]bool) bool {
 
 func registerTools(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowlist map[string]bool, activity *SessionActivity) {
 	writeQueue := newWriteQueue(defaultMCPWriteQueueSize)
+
+	// ─── mem_consolidate (profile: agent, deferred) ────────────────────
+	registerConsolidate(srv, s, allowlist, writeQueue)
 
 	// ─── mem_search (profile: agent, core — always in context) ─────────
 	if shouldRegister("mem_search", allowlist) {

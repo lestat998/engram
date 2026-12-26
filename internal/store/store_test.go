@@ -8846,9 +8846,9 @@ func seedMatchModeFixture(t *testing.T, s *Store) {
 	}
 }
 
-// TestSearchMatchMode_DefaultIsAND verifies that the default (AND) behaviour
-// returns 0 results when no single observation contains all query tokens.
-func TestSearchMatchMode_DefaultIsAND(t *testing.T) {
+// TestSearchMatchMode_DefaultMatchesAnyTerm verifies that the default returns
+// partial matches when no single observation contains all query tokens.
+func TestSearchMatchMode_DefaultMatchesAnyTerm(t *testing.T) {
 	s := newTestStore(t)
 	seedMatchModeFixture(t, s)
 
@@ -8856,13 +8856,13 @@ func TestSearchMatchMode_DefaultIsAND(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search error: %v", err)
 	}
-	if len(results) != 0 {
-		t.Fatalf("expected 0 results for AND query, got %d", len(results))
+	if len(results) != 3 {
+		t.Fatalf("expected 3 results for the default mode, got %d", len(results))
 	}
 }
 
-// TestSearchMatchMode_AllExplicit verifies that MatchMode "all" behaves
-// identically to the default AND mode.
+// TestSearchMatchMode_AllExplicit verifies that MatchMode "all" returns nothing
+// when no single observation contains every query token.
 func TestSearchMatchMode_AllExplicit(t *testing.T) {
 	s := newTestStore(t)
 	seedMatchModeFixture(t, s)

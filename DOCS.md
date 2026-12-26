@@ -196,7 +196,8 @@ Engram is local-first: local SQLite is authoritative; cloud features are optiona
 
 ### Search
 
-- `GET /search` — FTS5 search. Query: `?q=QUERY&type=TYPE&project=PROJECT&scope=SCOPE&limit=N`
+- `GET /search` — FTS5 search. Query: `?q=QUERY&type=TYPE&project=PROJECT&scope=SCOPE&limit=N&match_mode=any|all&all_projects=true`
+  - `match_mode` omitted or empty, `any` and `all` behave as described for [`mem_search`](#mem_search). Other values return `400`.
 
 ### Timeline
 
@@ -858,6 +859,20 @@ Returns success even when cwd is ambiguous — empty `project` + non-empty `avai
 
 Search persistent memory across all sessions. Supports FTS5 full-text search with type/project/scope/limit filters.
 
+Query with 2-3 distinctive keywords, not a full sentence, in the language the memories are stored in.
+
+| `match_mode` | Behavior |
+|--------------|----------|
+| omitted | Any term matches. The first half of the limit (rounded up) is reserved for the best memories that contain every term, and the remaining places follow the relevance ranking without repeats. |
+| `"any"` | Any term matches, ordered by relevance only. |
+| `"all"` | Every term must match. May return nothing. |
+
+When `match_mode` is omitted, the reserved places use every term of the query, and the relevance ranking uses at most the 12 longest distinct terms. Explicit `any` and `all` use every term. Exact `topic_key` matches (queries containing `/`) still come first and are all kept up to the limit. Type, project and scope filters apply in every mode. A query with no letters or numbers returns nothing.
+
+Results from the default or `any` may not contain every term, so a hit does not prove that a topic exists. Use `all` when an empty result must mean "no memory has all these terms".
+
+`GET /search`, `engram search` and the TUI use the same default. `engram search` and the TUI have no option to change the mode. Prompt search is unchanged and still requires every term.
+
 Set `all_projects: true` to search across every project instead of the resolved one. This bypasses project detection entirely and ignores the `project` argument, so an agent can recall a decision logged elsewhere without knowing the project key. The response envelope reports `project_source: "all_projects"` and an empty `project` to reflect the cross-project scope.
 
 Scope values accepted by the `scope` parameter: `project` (default), `personal`, `global`. When `scope: personal` is passed without an explicit `project` override, the project filter is cleared and personal observations are searched across all projects (cross-project personal scope).
@@ -1155,7 +1170,8 @@ Use `engram projects consolidate` to interactively merge variant project names, 
 ### Full-Text Search (FTS5)
 
 - Searches across title, content, tool_name, type, and project
-- Query sanitization: wraps each word in quotes to avoid FTS5 syntax errors
+- Query sanitization: splits on punctuation and quotes each term to avoid FTS5 syntax errors
+- Observation search matches any term by default, with full matches first; see [`mem_search`](#mem_search)
 - Supports type and project filters
 
 ### Timeline (Progressive Disclosure)

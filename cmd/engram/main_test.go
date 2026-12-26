@@ -474,6 +474,13 @@ func TestCmdSaveAndSearch(t *testing.T) {
 		t.Fatalf("unexpected search output: %q", searchOut)
 	}
 
+	// Any term is enough by default.
+	withArgs(t, "engram", "search", "my-content", "zzzz", "--project", "alpha")
+	partialOut, _ := captureOutput(t, func() { cmdSearch(cfg) })
+	if !strings.Contains(partialOut, "my-title") {
+		t.Fatalf("expected a partial match by default, got: %q", partialOut)
+	}
+
 	withArgs(t, "engram", "search", "definitely-not-found")
 	noneOut, noneErr := captureOutput(t, func() { cmdSearch(cfg) })
 	if noneErr != "" {

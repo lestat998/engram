@@ -3917,7 +3917,7 @@ func TestMemSave_NonAmbiguousExplicitProjectIgnoresStaleRecoveryReason(t *testin
 	if len(wrongResults) != 0 {
 		t.Fatal("stale recovery reason must not redirect write to cwd-detected project")
 	}
-	correctResults, _ := s.Search("stale recovery reason keeps explicit project", store.SearchOptions{Project: "explicit-target-project", Limit: 5})
+	correctResults, _ := s.Search("stale recovery reason keeps explicit project", store.SearchOptions{Project: "explicit-target-project", Limit: 5, MatchMode: "all"})
 	if len(correctResults) != 1 {
 		t.Fatalf("expected explicit project write, got %d", len(correctResults))
 	}
@@ -4491,7 +4491,7 @@ func TestMemSave_ExplicitBackedProjectRejectsAmbiguousNormalizationCollision(t *
 	if body["error_code"] != "project_name_collision" {
 		t.Fatalf("expected project_name_collision, got %v", body)
 	}
-	obs, searchErr := s.Search("explicit backed collision must fail", store.SearchOptions{Project: "foo-bar", Limit: 10})
+	obs, searchErr := s.Search("explicit backed collision must fail", store.SearchOptions{Project: "foo-bar", Limit: 10, MatchMode: "all"})
 	if searchErr != nil || len(obs) != 0 {
 		t.Fatalf("explicit collision must not write to collapsed bucket, obs=%d err=%v", len(obs), searchErr)
 	}
@@ -4533,7 +4533,7 @@ func TestMemSave_ExplicitProjectRejectsCollapsedStoreBucket(t *testing.T) {
 	if body["error_code"] != "project_name_collision" {
 		t.Fatalf("expected project_name_collision, got %v", body)
 	}
-	obs, searchErr := s.Search("collapsed store bucket must fail", store.SearchOptions{Project: "foo-bar", Limit: 10})
+	obs, searchErr := s.Search("collapsed store bucket must fail", store.SearchOptions{Project: "foo-bar", Limit: 10, MatchMode: "all"})
 	if searchErr != nil || len(obs) != 0 {
 		t.Fatalf("collapsed store bucket must not receive writes, obs=%d err=%v", len(obs), searchErr)
 	}
@@ -4606,7 +4606,7 @@ func TestMemSave_ExplicitProjectAcceptsExactStoreProject(t *testing.T) {
 	if body["project"] != "foo-bar" || body["project_source"] != project.SourceExplicitOverride {
 		t.Fatalf("expected explicit foo-bar envelope, got %v", body)
 	}
-	obs, searchErr := s.Search("exact foo-bar succeeds", store.SearchOptions{Project: "foo-bar", Limit: 10})
+	obs, searchErr := s.Search("exact foo-bar succeeds", store.SearchOptions{Project: "foo-bar", Limit: 10, MatchMode: "all"})
 	if searchErr != nil || len(obs) != 1 {
 		t.Fatalf("exact explicit project should write once, obs=%d err=%v", len(obs), searchErr)
 	}

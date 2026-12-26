@@ -17,10 +17,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Gentleman-Programming/engram/internal/timeutil"
 	sqlite "modernc.org/sqlite"
@@ -200,7 +202,7 @@ type SearchOptions struct {
 	Project   string `json:"project,omitempty"`
 	Scope     string `json:"scope,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
-	MatchMode string `json:"match_mode,omitempty"` // "all" (default) | "any"
+	MatchMode string `json:"match_mode,omitempty"` // "" (default: any term, full matches first) | "any" | "all"
 }
 
 type AddObservationParams struct {
@@ -3215,6 +3217,14 @@ func (s *Store) Timeline(observationID int64, before, after int) (*TimelineResul
 
 // ─── Search (FTS5) ───────────────────────────────────────────────────────────
 
+// maxDefaultRelevanceTerms bounds the relevance pass of the default search.
+// The store has one connection and latency grows with every ranked term, so a
+// pasted paragraph would hold up every other caller.
+const maxDefaultRelevanceTerms = 12
+
+// topicKeyRank marks an exact topic_key match, which sorts before any bm25 rank.
+const topicKeyRank = -1000
+
 func (s *Store) Search(query string, opts SearchOptions) ([]SearchResult, error) {
 	// Validate match_mode early so invalid values always error regardless of query shape.
 	switch opts.MatchMode {
@@ -3233,6 +3243,9 @@ func (s *Store) Search(query string, opts SearchOptions) ([]SearchResult, error)
 	}
 	if limit > s.cfg.MaxSearchResults {
 		limit = s.cfg.MaxSearchResults
+	}
+	if opts.MatchMode == "" {
+		return s.searchFullMatchesFirst(query, opts, limit)
 	}
 
 	var directResults []SearchResult
@@ -3272,7 +3285,7 @@ func (s *Store) Search(query string, opts SearchOptions) ([]SearchResult, error)
 				); err != nil {
 					break
 				}
-				sr.Rank = -1000
+				sr.Rank = topicKeyRank
 				directResults = append(directResults, sr)
 			}
 		}
@@ -3352,6 +3365,66 @@ func (s *Store) Search(query string, opts SearchOptions) ([]SearchResult, error)
 		results = results[:limit]
 	}
 	return results, nil
+}
+
+// searchFullMatchesFirst is the default search: any term matches, but relevance
+// alone can rank partial matches above full ones, so the first half of the limit
+// (rounded up) is reserved for what "all" returns for the query as written. The
+// "any" ranking of its longest distinct terms fills the remaining places without
+// repeating a memory. Exact topic_key matches are all kept, even past the half.
+func (s *Store) searchFullMatchesFirst(query string, opts SearchOptions, limit int) ([]SearchResult, error) {
+	opts.Limit, opts.MatchMode = limit, "all"
+	full, err := s.Search(query, opts)
+	if err != nil {
+		return nil, err
+	}
+	reserved := min((limit+1)/2, len(full))
+	for reserved < len(full) && full[reserved].Rank == topicKeyRank {
+		reserved++
+	}
+	results := full[:reserved]
+	terms := relevanceTerms(query)
+	if len(terms) == 0 {
+		return results, nil
+	}
+	opts.Limit, opts.MatchMode = limit, "any"
+	ranked, err := s.Search(strings.Join(terms, " "), opts)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]bool, len(results))
+	for _, r := range results {
+		seen[r.ID] = true
+	}
+	for _, r := range ranked {
+		if len(results) >= limit {
+			break
+		}
+		if !seen[r.ID] {
+			results = append(results, r)
+		}
+	}
+	return results, nil
+}
+
+// relevanceTerms returns the distinct terms of a query, ignoring case, and keeps
+// only the longest maxDefaultRelevanceTerms of them.
+func relevanceTerms(query string) []string {
+	var terms []string
+	seen := make(map[string]bool)
+	for _, term := range ftsTerms(query) {
+		if key := strings.ToLower(term); !seen[key] {
+			seen[key] = true
+			terms = append(terms, term)
+		}
+	}
+	if len(terms) > maxDefaultRelevanceTerms {
+		slices.SortStableFunc(terms, func(a, b string) int {
+			return utf8.RuneCountInString(b) - utf8.RuneCountInString(a)
+		})
+		terms = terms[:maxDefaultRelevanceTerms]
+	}
+	return terms
 }
 
 // ─── Stats ───────────────────────────────────────────────────────────────────

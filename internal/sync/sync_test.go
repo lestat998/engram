@@ -520,6 +520,8 @@ func TestLocalChunkExportUsesManifestIdentityCoverage(t *testing.T) {
 		}
 		for i := range data.Observations {
 			data.Observations[i].ID += 1000
+			// The chunk holds the version from before the local update.
+			data.Observations[i].UpdatedAt = "2025-01-01 00:00:00"
 		}
 		for i := range data.Prompts {
 			data.Prompts[i].ID += 1000

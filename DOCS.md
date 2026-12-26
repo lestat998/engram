@@ -1213,6 +1213,8 @@ Share memories through git repositories using compressed chunks with a manifest 
 - `engram sync --cloud --status --project <name>` — Shows local, remote, and pending chunk counts for the specified cloud project
 - `engram sync --project NAME` — Filters export to a specific project
 
+A memory already in a chunk is exported again only when the local copy is newer than the newest version of that memory in any chunk, so another machine's unrelated chunk never hides a local edit. A memory with no readable version in the chunks is exported once. Hard deletes and edits to already-exported sessions or prompts are not exported.
+
 ```
 .engram/
 ├── manifest.json          <- index of all chunks (small, git-mergeable)

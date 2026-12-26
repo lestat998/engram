@@ -414,9 +414,12 @@ func (sy *Syncer) Export(createdBy string, project string) (*SyncResult, error) 
 			return nil, fmt.Errorf("scan exported identities: %w", err)
 		}
 
-		// Filter to only new data (created after last chunk)
+		// Filter to only new data (created after last chunk). Observations are
+		// compared with their own exported version instead: an unrelated chunk
+		// from another machine must not hide a local edit.
 		chunk = sy.filterNewData(effectiveData, lastChunkTime)
 		includeMissingData(chunk, effectiveData, exported)
+		chunk.Observations = observationsForExport(effectiveData.Observations, exported, lastChunkTime)
 
 		// Relations are filtered by chunk presence, not timestamp; see the
 		// rationale on filterRelationMutationsForExport and issue #353.
@@ -1207,6 +1210,22 @@ type chunkIdentities struct {
 	observations map[string]struct{}
 	prompts      map[string]struct{}
 	relations    map[string]struct{}
+	// versions holds the newest exported version of every current observation
+	// present in the chunks, whether or not its signature is covered.
+	versions map[string]exportedVersion
+}
+
+type exportedVersion struct {
+	at            time.Time // zero when no chunk carries a readable timestamp
+	undatedDelete bool      // a delete mutation without a readable timestamp
+}
+
+func (c *chunkIdentities) recordVersion(syncID string, at time.Time) {
+	version := c.versions[syncID]
+	if at.After(version.at) {
+		version.at = at
+	}
+	c.versions[syncID] = version
 }
 
 type identityCandidate struct {
@@ -1321,6 +1340,7 @@ func (sy *Syncer) exportedChunkIdentities(m *Manifest, project string, candidate
 		observations: make(map[string]struct{}),
 		prompts:      make(map[string]struct{}),
 		relations:    make(map[string]struct{}),
+		versions:     make(map[string]exportedVersion),
 	}
 	if m == nil {
 		return identities, nil
@@ -1375,6 +1395,7 @@ func (sy *Syncer) exportedChunkIdentities(m *Manifest, project string, candidate
 			if !wanted || !projectMatches(targetProject, optionalString(observation.Project), observation.SessionID, sessionProjects) {
 				continue
 			}
+			identities.recordVersion(observation.SyncID, observationVersion(observation.CreatedAt, observation.UpdatedAt, observation.DeletedAt))
 			if !candidate.requireSignature {
 				identities.observations[observation.SyncID] = struct{}{}
 				continue
@@ -1405,12 +1426,121 @@ func (sy *Syncer) exportedChunkIdentities(m *Manifest, project string, candidate
 			}
 		}
 		for _, mutation := range chunk.Mutations {
-			if mutation.Entity == store.SyncEntityRelation {
+			switch mutation.Entity {
+			case store.SyncEntityRelation:
 				identities.relations[mutation.EntityKey] = struct{}{}
+			case store.SyncEntityObservation:
+				identities.recordObservationMutation(mutation, targetProject, candidates, sessionProjects)
 			}
 		}
 	}
 	return identities, nil
+}
+
+// recordObservationMutation adds an observation mutation to the exported
+// history. Deletes apply to the identity regardless of project, so a stale
+// local copy cannot undo them.
+func (c *chunkIdentities) recordObservationMutation(mutation store.SyncMutation, targetProject string, candidates *dataIdentityCandidates, sessionProjects map[string]string) {
+	var payload struct {
+		SyncID    string  `json:"sync_id"`
+		SessionID string  `json:"session_id"`
+		Project   *string `json:"project"`
+		CreatedAt string  `json:"created_at"`
+		UpdatedAt string  `json:"updated_at"`
+		DeletedAt *string `json:"deleted_at"`
+	}
+	// An unreadable payload adds no version evidence.
+	decodeErr := decodeSyncPayloadForProject([]byte(mutation.Payload), &payload)
+	syncID := strings.TrimSpace(mutation.EntityKey)
+	if syncID == "" {
+		syncID = payload.SyncID
+	}
+	candidate, wanted := candidates.observations[syncID]
+	if !wanted {
+		return
+	}
+
+	if mutation.Op == store.SyncOpDelete {
+		at := exportedTime(mutation.OccurredAt)
+		if deletedAt := exportedTime(optionalString(payload.DeletedAt)); deletedAt.After(at) {
+			at = deletedAt
+		}
+		c.recordVersion(syncID, at)
+		if at.IsZero() {
+			version := c.versions[syncID]
+			version.undatedDelete = true
+			c.versions[syncID] = version
+		}
+		c.observations[syncID] = struct{}{}
+		return
+	}
+
+	project := optionalString(payload.Project)
+	if strings.TrimSpace(project) == "" {
+		project = mutation.Project
+	}
+	if decodeErr != nil || !projectMatches(targetProject, project, payload.SessionID, sessionProjects) {
+		return
+	}
+	c.recordVersion(syncID, observationVersion(payload.CreatedAt, payload.UpdatedAt, payload.DeletedAt))
+	if !candidate.requireSignature {
+		c.observations[syncID] = struct{}{}
+	}
+}
+
+// observationVersion is the time of the latest change an observation snapshot
+// carries. A deleted row is versioned by its deletion: importing a delete bumps
+// updated_at locally, which must not look like a new change.
+func observationVersion(createdAt, updatedAt string, deletedAt *string) time.Time {
+	version := exportedTime(createdAt)
+	changed := exportedTime(optionalString(deletedAt))
+	if changed.IsZero() {
+		changed = exportedTime(updatedAt)
+	}
+	if changed.After(version) {
+		version = changed
+	}
+	return version
+}
+
+// exportedTime parses the timestamp formats found in chunks and the local
+// database. It returns the zero time for anything unreadable.
+func exportedTime(value string) time.Time {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999"} {
+		if parsed, err := time.Parse(layout, strings.TrimSpace(value)); err == nil {
+			return parsed.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+// observationsForExport selects the observations whose local version the chunks
+// do not hold yet. A present observation without a readable version is exported
+// once to establish one. An older local version never replaces a newer one.
+func observationsForExport(observations []store.Observation, exported *chunkIdentities, lastChunkTime string) []store.Observation {
+	var selected []store.Observation
+	for _, observation := range observations {
+		version, present := exported.versions[observation.SyncID]
+		local := observationVersion(observation.CreatedAt, observation.UpdatedAt, observation.DeletedAt)
+		_, covered := exported.observations[observation.SyncID]
+		var include bool
+		switch {
+		case !present:
+			include = true
+		case version.undatedDelete:
+			// A legacy tombstone cannot be compared, so keep the chunk time cutoff.
+			include = local.After(exportedTime(lastChunkTime)) && local.After(version.at)
+		case version.at.IsZero():
+			include = true
+		default:
+			// Duplicate rows for one sync_id need an exact copy at equal versions.
+			include = local.After(version.at) || (local.Equal(version.at) && !covered)
+		}
+		if include {
+			selected = append(selected, observation)
+		}
+	}
+	return selected
 }
 
 func optionalString(value *string) string {
@@ -1431,6 +1561,8 @@ func projectMatches(targetProject, entityProject, sessionID string, sessionProje
 	return entityProject == targetProject
 }
 
+// includeMissingData adds sessions and prompts absent from every chunk.
+// Observations are selected by observationsForExport.
 func includeMissingData(chunk *ChunkData, data *store.ExportData, exported *chunkIdentities) {
 	includedSessions := make(map[string]struct{}, len(chunk.Sessions))
 	for _, session := range chunk.Sessions {
@@ -1441,18 +1573,6 @@ func includeMissingData(chunk *ChunkData, data *store.ExportData, exported *chun
 		_, alreadyIncluded := includedSessions[session.ID]
 		if !wasExported && !alreadyIncluded {
 			chunk.Sessions = append(chunk.Sessions, session)
-		}
-	}
-
-	includedObservations := make(map[string]struct{}, len(chunk.Observations))
-	for _, observation := range chunk.Observations {
-		includedObservations[observation.SyncID] = struct{}{}
-	}
-	for _, observation := range data.Observations {
-		_, wasExported := exported.observations[observation.SyncID]
-		_, alreadyIncluded := includedObservations[observation.SyncID]
-		if !wasExported && !alreadyIncluded {
-			chunk.Observations = append(chunk.Observations, observation)
 		}
 	}
 

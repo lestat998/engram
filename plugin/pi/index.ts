@@ -422,7 +422,7 @@ const MEMORY_TOOL_SCHEMAS: Record<string, ReturnType<typeof Type.Object>> = {
     scope: optionalString("Filter by scope: project or personal"),
     limit: optionalNumber("Max results"),
     all_projects: optionalBoolean("Search across every project; when true project is ignored"),
-    match_mode: optionalString("Match mode: all (default) or any for broader recall"),
+    match_mode: optionalString("Token matching. Omit for the default: any token matches, with the first half of the results reserved for the best full matches and the rest by relevance. \"any\": any token matches, by relevance only. \"all\": every token must match (FTS5 AND) and nothing may be returned. Any other value returns an error."),
   }),
   mem_save: Type.Object({
     title: Type.String({ description: "Short, searchable title" }),

@@ -3322,7 +3322,7 @@ func (s *Store) Search(query string, opts SearchOptions) ([]SearchResult, error)
 		}
 	}
 
-	// Build FTS5 query: "all" (default) uses AND semantics; "any" uses OR for broader recall.
+	// Build FTS5 query: "all" uses AND semantics; "any" uses OR for broader recall.
 	var ftsQuery string
 	if opts.MatchMode == "any" {
 		ftsQuery = sanitizeFTSCandidates(query)

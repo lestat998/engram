@@ -52,7 +52,10 @@ test("mem_session_summary accepts explicit project fallback", () => {
 
 test("mem_search exposes and forwards match_mode and all_projects", () => {
   assert.match(source, /mem_search: Type\.Object\(\{[\s\S]*all_projects: optionalBoolean\("Search across every project; when true project is ignored"\)/);
-  assert.match(source, /mem_search: Type\.Object\(\{[\s\S]*match_mode: optionalString\("Match mode: all \(default\) or any for broader recall"\)/);
+  // Same wording as the MCP tool in internal/mcp/mcp.go.
+  const goSource = readFileSync(new URL("../../../internal/mcp/mcp.go", import.meta.url), "utf8");
+  const [, description] = goSource.match(/mcp\.WithString\("match_mode",\s*mcp\.Description\(("(?:[^"\\]|\\.)*")\)/);
+  assert.ok(source.includes(`match_mode: optionalString(${description}),`), "match_mode must describe the current default");
   assert.match(source, /case "mem_search":[\s\S]*project: params\.all_projects \? undefined : params\.project[\s\S]*match_mode: params\.match_mode[\s\S]*all_projects: params\.all_projects/);
 });
 

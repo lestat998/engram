@@ -371,3 +371,5 @@ Set up API with <private>sk-abc123</private> key
 
 1. **Plugin layer** — stripped before data leaves the process
 2. **Store layer** — `stripPrivateTags()` in Go before any DB write
+
+Nested blocks are redacted through the outer closing tag. A loose opening tag redacts through the next closing tag only, and a tag with no partner is left as written.

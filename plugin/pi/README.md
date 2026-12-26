@@ -152,7 +152,7 @@ this should not be persisted verbatim
 </private>
 ```
 
-The persisted payload keeps the surrounding text but replaces the private block with `[REDACTED]`. Redaction is applied recursively to string values in outgoing JSON payloads and to query values in Engram HTTP requests.
+The persisted payload keeps the surrounding text but replaces the private block with `[REDACTED]`. Nested blocks are redacted through the outer closing tag. A loose opening tag redacts through the next closing tag only, and a tag with no partner is left as written. Captured prompts are sent whole; the store enforces the length limit. Redaction is applied recursively to string values in outgoing JSON payloads and to query values in Engram HTTP requests.
 
 This is a lightweight convenience convention, not a full secret-scanning system. Do not rely on it to detect credentials automatically.
 

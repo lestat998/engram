@@ -1191,9 +1191,13 @@ Three-layer pattern for token-efficient memory retrieval:
 
 Example: `Set up API with <private>sk-abc123</private>` becomes `Set up API with [REDACTED]`
 
+Nested blocks are redacted through the outer closing tag. A loose opening tag redacts through the next closing tag only, and a tag with no partner is left as written.
+
 ### User Prompt Storage
 
 Separate table captures what the USER asked (not just tool calls). Gives future sessions the "why" behind the "what". Full FTS5 search support.
+
+The Pi and OpenCode plugins send captured prompts whole, after redaction. The store is what limits their length: content over 50,000 bytes (the default) is cut and marked `... [truncated]`.
 
 ### Export / Import
 

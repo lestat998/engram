@@ -1,0 +1,47 @@
+[
+  {
+    "name": "nested blocks end at the outer closing tag",
+    "input": "a <private>x <private>y</private> PIN=42</private> z",
+    "want": "a [REDACTED] z"
+  },
+  {
+    "name": "separate blocks keep the text between them",
+    "input": "a <PRIVATE>x</private> b <private>y</Private> c",
+    "want": "a [REDACTED] b [REDACTED] c"
+  },
+  {
+    "name": "nested blocks ignore tag case",
+    "input": "a <Private>x\n<PRIVATE>y</private>\nPIN=42</pRiVaTe> z",
+    "want": "a [REDACTED] z"
+  },
+  {
+    "name": "extra opening tag",
+    "input": "a <private>x <private>y</private> b",
+    "want": "a [REDACTED] b"
+  },
+  {
+    "name": "loose opening tag keeps later public text",
+    "input": "a <private> tag <private>x</private> keep <private>y</private> b",
+    "want": "a [REDACTED] keep [REDACTED] b"
+  },
+  {
+    "name": "closing tag alone is kept",
+    "input": "a </private> b and more",
+    "want": "a </private> b and more"
+  },
+  {
+    "name": "opening tag never closed is kept",
+    "input": "a <private>b and more",
+    "want": "a <private>b and more"
+  },
+  {
+    "name": "unpaired tags are kept",
+    "input": "a </private> b <private>c",
+    "want": "a </private> b <private>c"
+  },
+  {
+    "name": "multi-byte text around a block",
+    "input": "año 日本 <private>clave ñ</private> 🚀 fin",
+    "want": "año 日本 [REDACTED] 🚀 fin"
+  }
+]

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { redactPrivateTags, redactUrlPath, redactValue } from "../private-redaction.js";
 
 test("redactPrivateTags redacts multiline private blocks", () => {
@@ -34,3 +35,14 @@ test("redactValue recursively redacts strings in objects and arrays", () => {
     },
   });
 });
+
+// Shared with the Go store and OpenCode tests.
+const sharedCases = JSON.parse(readFileSync(new URL("./private-redaction-cases.json", import.meta.url), "utf8"));
+
+for (const { name, input, want } of sharedCases) {
+  test(`redactPrivateTags: ${name}`, () => {
+    assert.equal(redactPrivateTags(input), want);
+    // engramFetch redacts request bodies a second time.
+    assert.equal(redactPrivateTags(want), want);
+  });
+}

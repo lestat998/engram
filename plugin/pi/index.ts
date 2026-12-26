@@ -268,10 +268,6 @@ function fallbackProjectName(directory: string): string {
   return rawBasenameProjectName(directory).toLowerCase();
 }
 
-function truncate(str: string, max: number): string {
-  return str.length > max ? `${str.slice(0, max)}...` : str;
-}
-
 function errorStatusLabel(message: string): string {
   if (/ambiguous project/i.test(message)) return "ambiguous project";
   return "error";
@@ -820,7 +816,8 @@ export default function registerEngram(pi: ExtensionAPI) {
       await ensureSessionBestEffort(sessionId);
       const body: PromptBody = {
         session_id: sessionId,
-        content: stripPrivateTags(truncate(finalContent, 2000)),
+        // Sent whole: the store owns the content length limit.
+        content: stripPrivateTags(finalContent),
         project,
       };
       await bestEffortEngramFetch("/prompts", { method: "POST", body });
